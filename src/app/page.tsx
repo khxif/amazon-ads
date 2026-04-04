@@ -23,6 +23,7 @@ export default function UploadPage() {
   const [file, setFile] = useState<File | null>(null);
   const [catchAllAcos, setCatchAllAcos] = useState("");
   const [targetType, setTargetType] = useState("portfolio");
+  const [isProcessing, setIsProcessing] = useState(false);
   const [targets, setTargets] = useState<TargetRow[]>([
     { id: "", acos: "" },
   ]);
@@ -46,7 +47,7 @@ export default function UploadPage() {
   };
 
   const handleUpload = async () => {
-    if (!file) return;
+    if (!file || isProcessing) return;
 
     const targetsObj: Record<string, number> = {};
     targets.forEach((target) => {
@@ -66,17 +67,24 @@ export default function UploadPage() {
     formData.append("file", file);
     formData.append("config", JSON.stringify(payload));
 
-    const res = await fetch("/api/process", {
-      method: "POST",
-      body: formData,
-    });
+    setIsProcessing(true);
 
-    const blob = await res.blob();
-    const url = window.URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = "processed.xlsx";
-    anchor.click();
+    try {
+      const res = await fetch("/api/process", {
+        method: "POST",
+        body: formData,
+      });
+
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = "processed.xlsx";
+      anchor.click();
+      window.URL.revokeObjectURL(url);
+    } finally {
+      setIsProcessing(false);
+    }
   };
 
   return (
@@ -148,10 +156,13 @@ export default function UploadPage() {
                     type="file"
                     accept=".xlsx"
                     className="h-10"
+                    disabled={isProcessing}
                     onChange={(e) => setFile(e.target.files?.[0] || null)}
                   />
                   <p className="text-xs leading-5 text-muted-foreground">
-                    Accepted format: `.xlsx`
+                    {isProcessing
+                      ? "Processing workbook and preparing your download..."
+                      : "Accepted format: `.xlsx`"}
                   </p>
                 </div>
 
@@ -161,6 +172,7 @@ export default function UploadPage() {
                     id="catch-all-acos"
                     placeholder="e.g. 25"
                     className="h-10"
+                    disabled={isProcessing}
                     value={catchAllAcos}
                     onChange={(e) => setCatchAllAcos(e.target.value)}
                   />
@@ -183,6 +195,7 @@ export default function UploadPage() {
 
                 <RadioGroup
                   defaultValue="portfolio"
+                  disabled={isProcessing}
                   onValueChange={(value) => setTargetType(value)}
                   className="grid gap-3 sm:grid-cols-2"
                 >
@@ -255,6 +268,7 @@ export default function UploadPage() {
                               : "SKU"
                           }
                           className="h-10"
+                          disabled={isProcessing}
                           value={target.id}
                           onChange={(e) =>
                             handleChangeTarget(index, "id", e.target.value)
@@ -268,6 +282,7 @@ export default function UploadPage() {
                           id={`acos-${index}`}
                           placeholder="e.g. 18"
                           className="h-10"
+                          disabled={isProcessing}
                           value={target.acos}
                           onChange={(e) =>
                             handleChangeTarget(index, "acos", e.target.value)
@@ -289,6 +304,7 @@ export default function UploadPage() {
                   id="blacklist"
                   placeholder="comma separated values"
                   className="h-10"
+                  disabled={isProcessing}
                   value={blacklist}
                   onChange={(e) => setBlacklist(e.target.value)}
                 />
@@ -298,8 +314,19 @@ export default function UploadPage() {
                 </p>
               </div>
 
-              <Button onClick={handleUpload} className="h-11 w-full text-sm">
-                Process & Download
+              <Button
+                onClick={handleUpload}
+                disabled={!file || isProcessing}
+                className="h-11 w-full text-sm"
+              >
+                {isProcessing ? (
+                  <span className="inline-flex items-center gap-2">
+                    <span className="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />
+                    Processing...
+                  </span>
+                ) : (
+                  "Process & Download"
+                )}
               </Button>
             </CardContent>
           </Card>
