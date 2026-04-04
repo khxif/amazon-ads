@@ -1,838 +1,617 @@
-import { NextResponse } from 'next/server';
-import { HyperFormula } from 'hyperformula';
-import * as XLSX from 'xlsx';
+import { HyperFormula } from "hyperformula";
+import * as XLSX from "xlsx";
 
-export const runtime = 'nodejs';
+export const runtime = "nodejs";
 
-type CellValue = string | number | boolean | Date | null | undefined;
-type RowRecord = Record<string, CellValue>;
-type OptionalBidValue = number | '';
-type SubAcosType = 'portfolio' | 'sku';
+type PrimitiveCell = string | number | boolean | null | undefined;
 
-type RequestConfig = {
-  accountAcos: number;
-  subAcosType: SubAcosType;
-  subAcosTargets: Record<string, number>;
+type ProcessingConfig = {
+  catchAllAcos: number;
+  targetType: "portfolio" | "sku";
+  targets: Record<string, number>;
   blacklist: string[];
 };
 
-type ParsedSheet = {
-  sheetName: string;
-  headers: string[];
-  rows: RowRecord[];
-  columns: DetectedColumns;
-  isSponsoredBrand: boolean;
-};
+type CanonicalField =
+  | "spend"
+  | "sales"
+  | "bid"
+  | "state"
+  | "campaignName"
+  | "portfolioId";
 
-type DetectedColumns = {
-  campaignId: string | null;
-  campaignName: string | null;
-  keywordId: string | null;
-  portfolioId: string | null;
-  portfolioName: string | null;
-  spend: string | null;
-  sales: string | null;
-  clicks: string | null;
-  acos: string | null;
-  bid: string | null;
-  state: string | null;
-};
+type HeaderMap = Partial<Record<CanonicalField, number>>;
 
-type TargetResolver = {
+type TargetContext = {
   accountAcos: number;
-  subAcosType: SubAcosType;
-  portfolioTargets: Map<string, number>;
-  portfolioBlacklist: Set<string>;
-  skuTargets: Array<{ key: string; acos: number }>;
-  skuBlacklist: string[];
+  mode: "portfolio" | "sku";
+  portfolioTargetsMap: Map<string, number>;
+  skuTargetsMap: Map<string, number>;
+  blacklistSet: Set<string>;
+  skuMatcher: RegExp | null;
 };
 
-type AppliedRowChange = {
-  row: RowRecord;
-  oldBid: number;
-  newBid: OptionalBidValue;
-  oldAcos: number;
-  newAcos: number;
-  targetAcos: number;
+type RowContext = {
+  campaignName: string;
+  portfolioId: string;
 };
 
-type NormalizedRow = {
-  campaignId: string;
-  keywordId: string;
-  spend: number;
-  sales: number;
-  clicks: number;
-  currentBid: number;
-  currentAcos: number;
-  targetAcos: number;
+type PreparedRow = {
+  originalRow: PrimitiveCell[];
+  originalBid: PrimitiveCell;
   originalState: string;
+  bidNumber: number | null;
+  targetAcos: number;
 };
 
-type RowValidation = {
-  campaignId: string;
-  keywordId: string;
-  oldBid: number | null;
-  rawNewBid: number | null;
-  acpc: number | null;
-  threshold: number | null;
-  acos: number | null;
-  targetAcos: number | null;
-  projectedAcos: number | null;
-  decision: 'MODIFY' | 'KEEP';
+type ComputedRow = {
+  bid: number | "";
+  state: string;
 };
 
-type FormulaEvaluation = {
-  acpc: number | null;
-  threshold: number | null;
-  rawNewBid: number | null;
-  projectedAcos: number | null;
-};
-
-type BidFormulaEngine = ReturnType<typeof createBidFormulaEngine>;
-
-type ColumnMatcher = keyof DetectedColumns;
-
-const RESULT_SHEET_NAME = 'Results';
-const MIN_POSITIVE_BID = 0.02;
-const IGNORED_EXACT_SHEETS = new Set(['acos target and formula']);
-const RESULT_HEADERS = [
-  'Old Bid',
-  'New Bid',
-  'Old ACoS',
-  'New ACoS',
-  'Target ACoS',
-  'Source Sheet',
-] as const;
-
-const HEADER_ALIASES: Record<ColumnMatcher, string[]> = {
-  campaignId: ['campaignid'],
-  campaignName: ['campaignname', 'campaign'],
-  keywordId: ['keywordid'],
-  portfolioId: ['portfolioid'],
-  portfolioName: ['portfolioname'],
-  spend: ['spend', 'cost'],
-  sales: ['sales', 'attributedsales', 'attributedsales14d', 'totalsales'],
-  clicks: ['clicks', 'click'],
-  acos: ['acos', 'advertisingcostofsales'],
-  bid: ['bid', 'defaultbid'],
-  state: ['state', 'status'],
-};
+const IGNORED_SHEET_EXACT = "acos target and formula";
+const RESULTS_SHEET_NAME = "Results";
+const HELPER_COLUMNS = {
+  spend: "__NUM_SPEND",
+  sales: "__NUM_SALES",
+  bid: "__NUM_BID",
+  target: "__TARGET_ACOS",
+  currentAcos: "__CURRENT_ACOS",
+  newBid: "__NEW_BID",
+} as const;
 
 export async function POST(request: Request) {
   try {
     const formData = await request.formData();
-    const file = formData.get('file');
-    const configValue = formData.get('config');
+    const file = formData.get("file");
+    const configValue = formData.get("config");
 
-    if (!(file instanceof File) || typeof configValue !== 'string') {
-      return NextResponse.json(
-        { error: 'Missing or invalid file/config payload.' },
-        { status: 400 },
-      );
+    if (!(file instanceof File)) {
+      return Response.json({ error: "Missing file upload." }, { status: 400 });
     }
 
-    const config = parseConfig(configValue);
-
-    if (!config) {
-      return NextResponse.json({ error: 'Invalid config payload.' }, { status: 400 });
+    if (typeof configValue !== "string") {
+      return Response.json({ error: "Missing config payload." }, { status: 400 });
     }
 
-    const workbook = parseWorkbook(Buffer.from(await file.arrayBuffer()));
-    const resolver = createTargetResolver(config);
-    const changes = collectChanges(workbook, resolver);
-    const output = buildResultWorkbook(changes);
+    const parsedConfig = parseConfig(configValue);
+    if (!parsedConfig) {
+      return Response.json({ error: "Invalid config payload." }, { status: 400 });
+    }
 
-    return new NextResponse(new Uint8Array(output), {
-      headers: {
-        'Content-Disposition': `attachment; filename="${buildOutputFileName(file.name)}"`,
-        'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      },
+    const targetContext = buildTargetContext(parsedConfig);
+    const inputBuffer = Buffer.from(await file.arrayBuffer());
+    const workbook = XLSX.read(inputBuffer, {
+      type: "buffer",
+      dense: true,
+      cellDates: false,
     });
-  } catch {
-    return NextResponse.json({ error: 'Processing failed.' }, { status: 500 });
-  }
-}
 
-function parseWorkbook(buffer: Buffer): ParsedSheet[] {
-  const workbook = XLSX.read(buffer, {
-    type: 'buffer',
-    dense: true,
-    raw: true,
-  });
-  return workbook.SheetNames.flatMap(sheetName => {
-    if (!shouldProcessSheet(sheetName)) {
-      return [];
-    }
+    const resultsHeaders: string[] = [];
+    const resultsHeaderSet = new Set<string>();
+    const resultsRows: Record<string, PrimitiveCell>[] = [];
 
-    const sheet = workbook.Sheets[sheetName];
-
-    if (!sheet) {
-      return [];
-    }
-
-    const values = XLSX.utils.sheet_to_json<CellValue[]>(sheet, {
-      header: 1,
-      raw: true,
-      defval: null,
-      blankrows: false,
-    });
-    const headerRow = values[0];
-
-    if (!headerRow) {
-      return [];
-    }
-
-    const headers = headerRow.map(value => stringifyCell(value).trim());
-    const columns = detectColumns(headers);
-
-    if (!hasRequiredColumns(columns)) {
-      return [];
-    }
-
-    const rows = values.slice(1).map(rowValues => toRowRecord(headers, rowValues));
-
-    return [
-      {
-        sheetName,
-        headers,
-        rows,
-        columns,
-        isSponsoredBrand: sheetName.toLowerCase().includes('sponsored brand'),
-      },
-    ];
-  });
-}
-
-function detectColumns(headers: string[]): DetectedColumns {
-  const detected: DetectedColumns = {
-    campaignId: null,
-    campaignName: null,
-    keywordId: null,
-    portfolioId: null,
-    portfolioName: null,
-    spend: null,
-    sales: null,
-    clicks: null,
-    acos: null,
-    bid: null,
-    state: null,
-  };
-
-  for (const [key, aliases] of Object.entries(HEADER_ALIASES) as Array<[ColumnMatcher, string[]]>) {
-    detected[key] = findHeader(headers, aliases);
-  }
-
-  return detected;
-}
-
-function resolveTargetAcos(
-  row: RowRecord,
-  columns: DetectedColumns,
-  resolver: TargetResolver,
-): number {
-  if (resolver.subAcosType === 'portfolio') {
-    const portfolioId = normalizeKey(rowValue(row, columns.portfolioId));
-
-    if (
-      portfolioId &&
-      !resolver.portfolioBlacklist.has(portfolioId) &&
-      resolver.portfolioTargets.has(portfolioId)
-    ) {
-      return resolver.portfolioTargets.get(portfolioId) ?? resolver.accountAcos;
-    }
-
-    return resolver.accountAcos;
-  }
-
-  const campaignName = normalizeKey(rowValue(row, columns.campaignName));
-
-  if (!campaignName) {
-    return resolver.accountAcos;
-  }
-
-  for (const blacklistEntry of resolver.skuBlacklist) {
-    if (campaignName.includes(blacklistEntry)) {
-      return resolver.accountAcos;
-    }
-  }
-
-  for (const entry of resolver.skuTargets) {
-    if (campaignName.includes(entry.key)) {
-      return entry.acos;
-    }
-  }
-
-  return resolver.accountAcos;
-}
-
-function applyRowLogic(
-  row: RowRecord,
-  sheet: ParsedSheet,
-  validation: RowValidation,
-): AppliedRowChange | null {
-  if (validation.decision !== 'MODIFY') {
-    return null;
-  }
-
-  if (
-    validation.oldBid === null ||
-    validation.acos === null ||
-    validation.targetAcos === null ||
-    validation.rawNewBid === null
-  ) {
-    return null;
-  }
-
-  const originalState = stringifyCell(rowValue(row, sheet.columns.state)).trim();
-  const oldAcos = validation.acos;
-
-  let nextBid: OptionalBidValue = roundToCurrency(
-    validation.rawNewBid <= 0 ? MIN_POSITIVE_BID : validation.rawNewBid,
-  );
-  let nextState = originalState;
-
-  if (sheet.isSponsoredBrand && typeof nextBid === 'number' && nextBid <= 0.32) {
-    nextBid = '';
-    nextState = 'paused';
-  }
-
-  const bidChanged =
-    nextBid === '' ? true : roundToCurrency(nextBid) !== roundToCurrency(validation.oldBid);
-  const stateChanged = normalizeKey(nextState) !== normalizeKey(originalState);
-
-  if (!bidChanged && !stateChanged) {
-    return null;
-  }
-
-  const newAcos = typeof nextBid === 'number' ? (validation.projectedAcos ?? oldAcos) : oldAcos;
-
-  const updatedRow: RowRecord = { ...row };
-
-  if (sheet.columns.bid) {
-    updatedRow[sheet.columns.bid] = nextBid;
-  }
-
-  if (sheet.columns.state) {
-    updatedRow[sheet.columns.state] = nextState;
-  }
-
-  return {
-    row: updatedRow,
-    oldBid: roundToCurrency(validation.oldBid),
-    newBid: nextBid,
-    oldAcos,
-    newAcos,
-    targetAcos: validation.targetAcos,
-  };
-}
-
-function collectChanges(sheets: ParsedSheet[], resolver: TargetResolver): RowRecord[] {
-  const changes: RowRecord[] = [];
-  const debugRows: RowValidation[] = [];
-  const formulaEngine = createBidFormulaEngine();
-
-  try {
-    for (const sheet of sheets) {
-      for (const row of sheet.rows) {
-        const validation = validateRowForModification(row, sheet, resolver, formulaEngine);
-        debugRows.push(validation);
-
-        const applied = applyRowLogic(row, sheet, validation);
-
-        if (!applied) {
-          continue;
-        }
-
-        const resultRow: RowRecord = {};
-
-        for (const header of sheet.headers) {
-          resultRow[header] = applied.row[header] ?? null;
-        }
-
-        resultRow['Old Bid'] = applied.oldBid;
-        resultRow['New Bid'] = applied.newBid;
-        resultRow['Old ACoS'] = percentToFraction(applied.oldAcos);
-        resultRow['New ACoS'] = percentToFraction(applied.newAcos);
-        resultRow['Target ACoS'] = percentToFraction(applied.targetAcos);
-        resultRow['Source Sheet'] = sheet.sheetName;
-
-        changes.push(resultRow);
-      }
-    }
-  } finally {
-    formulaEngine.destroy();
-  }
-
-  return changes;
-}
-
-function validateRowForModification(
-  row: RowRecord,
-  sheet: ParsedSheet,
-  resolver: TargetResolver,
-  formulaEngine: BidFormulaEngine,
-): RowValidation {
-  const normalized = normalizeRow(row, sheet, resolver);
-
-  if (!normalized) {
-    return {
-      campaignId: stringifyCell(rowValue(row, sheet.columns.campaignId)).trim(),
-      keywordId: stringifyCell(rowValue(row, sheet.columns.keywordId)).trim(),
-      oldBid: parseNumber(rowValue(row, sheet.columns.bid)),
-      rawNewBid: null,
-      acpc: null,
-      threshold: null,
-      acos: null,
-      targetAcos: null,
-      projectedAcos: null,
-      decision: 'KEEP',
-    };
-  }
-
-  const formulaEvaluation = evaluateBidFormulas(formulaEngine, normalized);
-  const { acpc, threshold, rawNewBid } = formulaEvaluation;
-  const decision = decideRow(normalized, formulaEvaluation);
-
-  return {
-    campaignId: normalized.campaignId,
-    keywordId: normalized.keywordId,
-    oldBid: normalized.currentBid,
-    rawNewBid,
-    acpc,
-    threshold,
-    acos: normalized.currentAcos,
-    targetAcos: normalized.targetAcos,
-    projectedAcos: formulaEvaluation.projectedAcos,
-    decision,
-  };
-}
-
-function buildResultWorkbook(changes: RowRecord[]): Buffer {
-  const workbook = XLSX.utils.book_new();
-  const baseHeaders =
-    changes.length > 0
-      ? Object.keys(changes[0]).filter(header => !RESULT_HEADERS.includes(header as never))
-      : [];
-  const headers = [...baseHeaders, ...RESULT_HEADERS];
-  const worksheet = XLSX.utils.json_to_sheet(changes, {
-    header: headers,
-    skipHeader: false,
-  });
-
-  formatPercentageColumns(worksheet, headers);
-  XLSX.utils.book_append_sheet(workbook, worksheet, RESULT_SHEET_NAME);
-
-  return XLSX.write(workbook, {
-    type: 'buffer',
-    bookType: 'xlsx',
-    compression: true,
-  });
-}
-
-function parseConfig(rawConfig: string): RequestConfig | null {
-  try {
-    const parsed = JSON.parse(rawConfig) as Partial<RequestConfig> & {
-      catchAllAcos?: unknown;
-      targetType?: unknown;
-      targets?: unknown;
-    };
-
-    const accountAcos = toFiniteNumber(parsed.accountAcos ?? parsed.catchAllAcos);
-    const subAcosType = getSubAcosType(parsed.subAcosType ?? parsed.targetType);
-    const rawTargets = getTargetsRecord(parsed.subAcosTargets ?? parsed.targets);
-    const blacklist = Array.isArray(parsed.blacklist)
-      ? parsed.blacklist.map(value => String(value).trim()).filter(Boolean)
-      : [];
-
-    if (accountAcos === null || accountAcos <= 0 || !subAcosType || !rawTargets) {
-      return null;
-    }
-
-    const subAcosTargets: Record<string, number> = {};
-
-    for (const [key, value] of Object.entries(rawTargets)) {
-      const acos = toFiniteNumber(value);
-
-      if (!key.trim() || acos === null || acos <= 0) {
+    for (const sheetName of workbook.SheetNames) {
+      if (!shouldProcessSheet(sheetName)) {
         continue;
       }
 
-      subAcosTargets[key.trim()] = acos;
+      const worksheet = workbook.Sheets[sheetName];
+      if (!worksheet) {
+        continue;
+      }
+
+      const sheetRows = processCampaignSheet(
+        sheetName,
+        worksheet,
+        targetContext,
+        resultsHeaders,
+        resultsHeaderSet
+      );
+
+      resultsRows.push(...sheetRows);
+    }
+
+    const outputWorkbook = XLSX.utils.book_new();
+    const outputData =
+      resultsHeaders.length > 0
+        ? [
+            resultsHeaders,
+            ...resultsRows.map((row) => resultsHeaders.map((header) => row[header] ?? "")),
+          ]
+        : [[]];
+
+    const resultsSheet = XLSX.utils.aoa_to_sheet(outputData);
+    XLSX.utils.book_append_sheet(outputWorkbook, resultsSheet, RESULTS_SHEET_NAME);
+
+    const outputBuffer = XLSX.write(outputWorkbook, {
+      type: "buffer",
+      bookType: "xlsx",
+    });
+
+    return new Response(outputBuffer, {
+      status: 200,
+      headers: {
+        "Content-Type":
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "Content-Disposition": 'attachment; filename="processed.xlsx"',
+        "Cache-Control": "no-store",
+      },
+    });
+  } catch (error) {
+    console.error("Failed to process bulk workbook", error);
+    return Response.json(
+      { error: "Failed to process workbook." },
+      { status: 500 }
+    );
+  }
+}
+
+function parseConfig(configValue: string): ProcessingConfig | null {
+  try {
+    const parsed = JSON.parse(configValue) as Partial<ProcessingConfig>;
+    if (
+      typeof parsed.catchAllAcos !== "number" ||
+      (parsed.targetType !== "portfolio" && parsed.targetType !== "sku") ||
+      typeof parsed.targets !== "object" ||
+      parsed.targets === null ||
+      !Array.isArray(parsed.blacklist)
+    ) {
+      return null;
     }
 
     return {
-      accountAcos,
-      subAcosType,
-      subAcosTargets,
-      blacklist,
+      catchAllAcos: parsed.catchAllAcos,
+      targetType: parsed.targetType,
+      targets: parsed.targets,
+      blacklist: parsed.blacklist.filter((value): value is string => typeof value === "string"),
     };
   } catch {
     return null;
   }
 }
 
-function createTargetResolver(config: RequestConfig): TargetResolver {
-  const portfolioTargets = new Map<string, number>();
-  const skuTargets: Array<{ key: string; acos: number }> = [];
+function buildTargetContext(config: ProcessingConfig): TargetContext {
+  const accountAcos = normalizeAcos(config.catchAllAcos);
+  const blacklistSet = new Set(
+    config.blacklist
+      .map((value) => normalizeKey(value))
+      .filter((value) => value.length > 0)
+  );
 
-  for (const [key, value] of Object.entries(config.subAcosTargets)) {
-    const normalizedKey = normalizeKey(key);
+  const portfolioTargetsMap = new Map<string, number>();
+  const skuTargetsMap = new Map<string, number>();
 
-    if (!normalizedKey) {
+  for (const [rawKey, rawAcos] of Object.entries(config.targets)) {
+    const key = normalizeKey(rawKey);
+    const acos = normalizeAcos(rawAcos);
+
+    if (!key || acos === null) {
       continue;
     }
 
-    if (config.subAcosType === 'portfolio') {
-      portfolioTargets.set(normalizedKey, value);
+    if (config.targetType === "portfolio") {
+      portfolioTargetsMap.set(key, acos);
     } else {
-      skuTargets.push({ key: normalizedKey, acos: value });
+      skuTargetsMap.set(key, acos);
     }
   }
 
-  skuTargets.sort((left, right) => right.key.length - left.key.length);
+  const sortedSkuKeys = [...skuTargetsMap.keys()].sort(
+    (left, right) => right.length - left.length
+  );
 
   return {
-    accountAcos: config.accountAcos,
-    subAcosType: config.subAcosType,
-    portfolioTargets,
-    portfolioBlacklist: new Set(config.blacklist.map(normalizeKey).filter(Boolean)),
-    skuTargets,
-    skuBlacklist: config.blacklist.map(normalizeKey).filter(Boolean),
+    accountAcos: accountAcos ?? 0,
+    mode: config.targetType,
+    portfolioTargetsMap,
+    skuTargetsMap,
+    blacklistSet,
+    skuMatcher:
+      config.targetType === "sku" && sortedSkuKeys.length > 0
+        ? new RegExp(sortedSkuKeys.map(escapeRegex).join("|"), "i")
+        : null,
   };
 }
 
 function shouldProcessSheet(sheetName: string): boolean {
-  const lowerName = sheetName.toLowerCase();
+  const lowered = sheetName.trim().toLowerCase();
 
-  if (IGNORED_EXACT_SHEETS.has(lowerName)) {
+  if (lowered === IGNORED_SHEET_EXACT) {
     return false;
   }
 
-  if (lowerName.includes('computation') || lowerName.includes('result')) {
+  if (lowered.includes("computation") || lowered.includes("result")) {
     return false;
   }
 
-  return lowerName.endsWith('campaigns');
+  return lowered.endsWith("campaigns");
 }
 
-function findHeader(headers: string[], aliases: string[]): string | null {
-  const normalizedHeaders = headers.map(header => ({
-    original: header,
-    normalized: normalizeHeader(header),
-  }));
+function processCampaignSheet(
+  sheetName: string,
+  worksheet: XLSX.WorkSheet,
+  targetContext: TargetContext,
+  resultsHeaders: string[],
+  resultsHeaderSet: Set<string>
+): Record<string, PrimitiveCell>[] {
+  const rows = XLSX.utils.sheet_to_json(worksheet, {
+    header: 1,
+    raw: true,
+    defval: "",
+  }) as PrimitiveCell[][];
 
-  for (const alias of aliases) {
-    const exact = normalizedHeaders.find(header => header.normalized === alias);
-
-    if (exact) {
-      return exact.original;
-    }
+  if (rows.length === 0) {
+    return [];
   }
 
-  for (const alias of aliases) {
-    const partial = normalizedHeaders.find(header => header.normalized.includes(alias));
+  const originalHeaders = rows[0].map((value, index) => {
+    const header = stringifyCell(value).trim();
+    return header || `Column ${index + 1}`;
+  });
 
-    if (partial) {
-      return partial.original;
-    }
-  }
-
-  return null;
-}
-
-function hasRequiredColumns(columns: DetectedColumns): boolean {
-  return Boolean(
-    columns.campaignName &&
-    columns.spend &&
-    columns.sales &&
-    columns.clicks &&
-    columns.bid &&
-    columns.state,
-  );
-}
-
-function toRowRecord(headers: string[], values: CellValue[] = []): RowRecord {
-  const row: RowRecord = {};
-
-  for (let index = 0; index < headers.length; index += 1) {
-    row[headers[index]] = values[index] ?? null;
-  }
-
-  return row;
-}
-
-function rowValue(row: RowRecord, key: string | null): CellValue {
-  return key ? row[key] : null;
-}
-
-function parseNumber(value: CellValue): number | null {
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : null;
-  }
-
-  if (typeof value !== 'string') {
-    return null;
-  }
-
-  const normalized = value.replace(/[$,%\s,]/g, '').trim();
-
-  if (!normalized) {
-    return null;
-  }
-
-  const parsed = Number(normalized);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function parseAcosPercent(value: CellValue): number | null {
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      return null;
-    }
-
-    return value <= 1 ? value * 100 : value;
-  }
-
-  if (typeof value !== 'string') {
-    return null;
-  }
-
-  const trimmed = value.trim();
-
-  if (!trimmed) {
-    return null;
-  }
-
-  if (trimmed.endsWith('%')) {
-    const parsedPercent = Number(trimmed.slice(0, -1).replace(/,/g, '').trim());
-    return Number.isFinite(parsedPercent) ? parsedPercent : null;
-  }
-
-  const parsed = Number(trimmed.replace(/,/g, ''));
-
-  if (!Number.isFinite(parsed)) {
-    return null;
-  }
-
-  return parsed <= 1 ? parsed * 100 : parsed;
-}
-
-function getSubAcosType(value: unknown): SubAcosType | null {
-  return value === 'portfolio' || value === 'sku' ? value : null;
-}
-
-function getTargetsRecord(value: unknown): Record<string, unknown> | null {
-  return isRecord(value) ? value : null;
-}
-
-function normalizeRow(
-  row: RowRecord,
-  sheet: ParsedSheet,
-  resolver: TargetResolver,
-): NormalizedRow | null {
-  const spend = parseNumber(rowValue(row, sheet.columns.spend));
-  const sales = parseNumber(rowValue(row, sheet.columns.sales));
-  const clicks = parseNumber(rowValue(row, sheet.columns.clicks));
-  const currentBid = parseNumber(rowValue(row, sheet.columns.bid));
-  const currentAcos =
-    parseAcosPercent(rowValue(row, sheet.columns.acos)) ??
-    (spend !== null && sales !== null ? computeAcosFallback(spend, sales) : null);
-  const targetAcos = resolveTargetAcos(row, sheet.columns, resolver);
+  const headerMap = buildHeaderMap(originalHeaders);
 
   if (
-    spend === null ||
-    sales === null ||
-    clicks === null ||
-    currentBid === null ||
-    currentAcos === null ||
-    !Number.isFinite(targetAcos) ||
-    spend < 0 ||
-    sales < 0 ||
-    clicks <= 0 ||
-    currentBid <= 0 ||
-    currentAcos <= 0 ||
-    targetAcos <= 0
+    headerMap.spend === undefined ||
+    headerMap.sales === undefined ||
+    headerMap.bid === undefined
   ) {
-    return null;
+    return [];
   }
 
-  return {
-    campaignId: stringifyCell(rowValue(row, sheet.columns.campaignId)).trim(),
-    keywordId: stringifyCell(rowValue(row, sheet.columns.keywordId)).trim(),
-    spend,
-    sales,
-    clicks,
-    currentBid,
-    currentAcos,
-    targetAcos,
-    originalState: stringifyCell(rowValue(row, sheet.columns.state)).trim(),
-  };
-}
-
-function createBidFormulaEngine() {
-  const hf = HyperFormula.buildFromArray(
-    [
-      [
-        'Spend',
-        'Clicks',
-        'ACoSDecimal',
-        'TargetDecimal',
-        'Bid',
-        'ACPC',
-        'Threshold',
-        'NewBid',
-        'ProjectedAcos',
-      ],
-      [0, 0, 0, 0, 0, '=A2/B2', '=F2*0.9', '=(1-(C2-D2))*E2', '=IF(E2=0,C2,H2/E2*C2)'],
-    ],
-    { licenseKey: 'gpl-v3' },
-  );
-
-  return {
-    evaluate(normalized: NormalizedRow): FormulaEvaluation {
-      hf.setCellContents({ sheet: 0, row: 1, col: 0 }, [
-        [
-          normalized.spend,
-          normalized.clicks,
-          normalized.currentAcos / 100,
-          normalized.targetAcos / 100,
-          normalized.currentBid,
-        ],
-      ]);
-
-      return {
-        acpc: normalizeFormulaNumber(hf.getCellValue({ sheet: 0, row: 1, col: 5 })),
-        threshold: normalizeFormulaNumber(hf.getCellValue({ sheet: 0, row: 1, col: 6 })),
-        rawNewBid: normalizeFormulaNumber(hf.getCellValue({ sheet: 0, row: 1, col: 7 })),
-        projectedAcos: normalizePercentFormulaNumber(hf.getCellValue({ sheet: 0, row: 1, col: 8 })),
-      };
-    },
-    destroy() {
-      hf.destroy();
-    },
-  };
-}
-
-function evaluateBidFormulas(
-  formulaEngine: BidFormulaEngine,
-  normalized: NormalizedRow,
-): FormulaEvaluation {
-  return formulaEngine.evaluate(normalized);
-}
-
-function decideRow(
-  normalized: NormalizedRow,
-  evaluation: FormulaEvaluation,
-): RowValidation['decision'] {
-  if (evaluation.acpc === null || evaluation.threshold === null || evaluation.rawNewBid === null) {
-    return 'KEEP';
-  }
-
-  return normalized.currentAcos > normalized.targetAcos &&
-    normalized.currentBid > evaluation.acpc &&
-    evaluation.rawNewBid > 0 &&
-    evaluation.rawNewBid <= evaluation.threshold
-    ? 'MODIFY'
-    : 'KEEP';
-}
-
-function computeAcosFallback(spend: number, sales: number): number | null {
-  const ratio = safeDivide(spend, sales);
-  return ratio === null ? null : roundToPercent(ratio * 100);
-}
-
-function formatPercentageColumns(worksheet: XLSX.WorkSheet, headers: string[]) {
-  const ref = worksheet['!ref'];
-
-  if (!ref) {
-    return;
-  }
-
-  const range = XLSX.utils.decode_range(ref);
-
-  for (let columnIndex = 0; columnIndex < headers.length; columnIndex += 1) {
-    if (!normalizeHeader(headers[columnIndex]).includes('acos')) {
-      continue;
+  for (const header of originalHeaders) {
+    if (!resultsHeaderSet.has(header)) {
+      resultsHeaderSet.add(header);
+      resultsHeaders.push(header);
     }
+  }
 
-    for (let rowIndex = 1; rowIndex <= range.e.r; rowIndex += 1) {
-      const cellAddress = XLSX.utils.encode_cell({ r: rowIndex, c: columnIndex });
-      const cell = worksheet[cellAddress];
+  const preparedRows: PreparedRow[] = [];
+  const hyperFormulaData: (PrimitiveCell | string)[][] = [
+    [
+      ...originalHeaders,
+      HELPER_COLUMNS.spend,
+      HELPER_COLUMNS.sales,
+      HELPER_COLUMNS.bid,
+      HELPER_COLUMNS.target,
+      HELPER_COLUMNS.currentAcos,
+      HELPER_COLUMNS.newBid,
+    ],
+  ];
 
-      if (!cell || typeof cell.v !== 'number') {
+  const spendColumn = originalHeaders.length;
+  const salesColumn = spendColumn + 1;
+  const bidColumn = spendColumn + 2;
+  const targetColumn = spendColumn + 3;
+  const currentAcosColumn = spendColumn + 4;
+  const newBidColumn = spendColumn + 5;
+
+  for (let rowIndex = 1; rowIndex < rows.length; rowIndex += 1) {
+    const paddedRow = padRow(rows[rowIndex] ?? [], originalHeaders.length);
+    const spendNumber = parseNumber(paddedRow[headerMap.spend]);
+    const salesNumber = parseNumber(paddedRow[headerMap.sales]);
+    const bidNumber = parseNumber(paddedRow[headerMap.bid]);
+    const rowContext = getRowContext(paddedRow, headerMap);
+    const targetAcos = getTargetAcos(rowContext, targetContext);
+
+    preparedRows.push({
+      originalRow: paddedRow,
+      originalBid: paddedRow[headerMap.bid],
+      originalState:
+        headerMap.state === undefined ? "" : stringifyCell(paddedRow[headerMap.state]).trim(),
+      bidNumber,
+      targetAcos,
+    });
+
+    const formulaRowNumber = rowIndex + 1;
+    const spendRef = toCellReference(spendColumn, formulaRowNumber);
+    const salesRef = toCellReference(salesColumn, formulaRowNumber);
+    const bidRef = toCellReference(bidColumn, formulaRowNumber);
+    const targetRef = toCellReference(targetColumn, formulaRowNumber);
+    const currentAcosRef = toCellReference(currentAcosColumn, formulaRowNumber);
+
+    hyperFormulaData.push([
+      ...paddedRow,
+      spendNumber ?? "",
+      salesNumber ?? "",
+      bidNumber ?? "",
+      targetAcos,
+      `=IF(OR(${spendRef}="",${salesRef}="",${salesRef}=0),"",${spendRef}/${salesRef})`,
+      `=IF(OR(${bidRef}="",${currentAcosRef}="",${targetRef}=""),"",IF(${currentAcosRef}>${targetRef},ROUND(MAX(${bidRef}*0.2,MIN(${bidRef}*1.5,${bidRef}*(${targetRef}/${currentAcosRef}))),2),${bidRef}))`,
+    ]);
+  }
+
+  const hf = HyperFormula.buildFromArray(hyperFormulaData, {
+    licenseKey: "gpl-v3",
+    useColumnIndex: true,
+  });
+
+  try {
+    const values = hf.getSheetValues(0);
+    const changedRows: Record<string, PrimitiveCell>[] = [];
+    const isSponsoredBrandsSheet = isSponsoredBrands(sheetName);
+
+    for (let rowIndex = 0; rowIndex < preparedRows.length; rowIndex += 1) {
+      const preparedRow = preparedRows[rowIndex];
+      const valueRow = values[rowIndex + 1] ?? [];
+      const currentAcos = asNumber(valueRow[currentAcosColumn]);
+      const evaluatedBid = asNumber(valueRow[newBidColumn]);
+
+      if (
+        preparedRow.bidNumber === null ||
+        currentAcos === null ||
+        evaluatedBid === null
+      ) {
         continue;
       }
 
-      cell.t = 'n';
-      cell.z = '0.00%';
+      const computedRow = computeNewBid({
+        currentBid: preparedRow.bidNumber,
+        currentAcos,
+        targetAcos: preparedRow.targetAcos,
+        evaluatedBid,
+        originalState: preparedRow.originalState,
+        sponsoredBrandsSheet: isSponsoredBrandsSheet,
+      });
+
+      if (
+        !isRowChanged({
+          originalBid: preparedRow.originalBid,
+          originalBidNumber: preparedRow.bidNumber,
+          originalState: preparedRow.originalState,
+          updatedBid: computedRow.bid,
+          updatedState: computedRow.state,
+        })
+      ) {
+        continue;
+      }
+
+      const outputRow = createOutputRow(originalHeaders, preparedRow.originalRow);
+      outputRow[originalHeaders[headerMap.bid]] = computedRow.bid;
+
+      if (headerMap.state !== undefined) {
+        outputRow[originalHeaders[headerMap.state]] = computedRow.state;
+      }
+
+      changedRows.push(outputRow);
     }
+
+    return changedRows;
+  } finally {
+    hf.destroy();
   }
 }
 
-function buildOutputFileName(fileName: string): string {
-  const baseName = fileName.toLowerCase().endsWith('.xlsx') ? fileName.slice(0, -5) : fileName;
+function buildHeaderMap(headers: string[]): HeaderMap {
+  const headerMap: HeaderMap = {};
 
-  return `${baseName}-results.xlsx`;
+  headers.forEach((header, index) => {
+    const normalized = normalizeHeader(header);
+
+    if (normalized === "spend" && headerMap.spend === undefined) {
+      headerMap.spend = index;
+    } else if (normalized === "sales" && headerMap.sales === undefined) {
+      headerMap.sales = index;
+    } else if (normalized === "bid" && headerMap.bid === undefined) {
+      headerMap.bid = index;
+    } else if (normalized === "state" && headerMap.state === undefined) {
+      headerMap.state = index;
+    } else if (
+      normalized === "campaignname" &&
+      headerMap.campaignName === undefined
+    ) {
+      headerMap.campaignName = index;
+    } else if (
+      (normalized === "portfolioid" || normalized === "portfolio") &&
+      headerMap.portfolioId === undefined
+    ) {
+      headerMap.portfolioId = index;
+    }
+  });
+
+  return headerMap;
 }
 
-function stringifyCell(value: CellValue): string {
+function getRowContext(row: PrimitiveCell[], headerMap: HeaderMap): RowContext {
+  return {
+    campaignName:
+      headerMap.campaignName === undefined
+        ? ""
+        : stringifyCell(row[headerMap.campaignName]).trim(),
+    portfolioId:
+      headerMap.portfolioId === undefined
+        ? ""
+        : stringifyCell(row[headerMap.portfolioId]).trim(),
+  };
+}
+
+function getTargetAcos(row: RowContext, context: TargetContext): number {
+  if (context.mode === "portfolio") {
+    const portfolioKey = normalizeKey(row.portfolioId);
+
+    if (
+      portfolioKey &&
+      !context.blacklistSet.has(portfolioKey) &&
+      context.portfolioTargetsMap.has(portfolioKey)
+    ) {
+      return context.portfolioTargetsMap.get(portfolioKey) ?? context.accountAcos;
+    }
+
+    return context.accountAcos;
+  }
+
+  const matchedSku = extractSkuMatch(row.campaignName, context);
+  if (
+    matchedSku &&
+    !context.blacklistSet.has(matchedSku) &&
+    context.skuTargetsMap.has(matchedSku)
+  ) {
+    return context.skuTargetsMap.get(matchedSku) ?? context.accountAcos;
+  }
+
+  return context.accountAcos;
+}
+
+function extractSkuMatch(campaignName: string, context: TargetContext): string | null {
+  if (!campaignName || !context.skuMatcher) {
+    return null;
+  }
+
+  const match = campaignName.match(context.skuMatcher);
+  if (!match?.[0]) {
+    return null;
+  }
+
+  return normalizeKey(match[0]);
+}
+
+function computeNewBid({
+  currentBid,
+  currentAcos,
+  targetAcos,
+  evaluatedBid,
+  originalState,
+  sponsoredBrandsSheet,
+}: {
+  currentBid: number;
+  currentAcos: number;
+  targetAcos: number;
+  evaluatedBid: number;
+  originalState: string;
+  sponsoredBrandsSheet: boolean;
+}): ComputedRow {
+  if (currentAcos <= targetAcos) {
+    return {
+      bid: roundToTwoDecimals(currentBid),
+      state: originalState,
+    };
+  }
+
+  const roundedBid = roundToTwoDecimals(evaluatedBid);
+  if (sponsoredBrandsSheet && roundedBid <= 0.32) {
+    return {
+      bid: "",
+      state: "paused",
+    };
+  }
+
+  return {
+    bid: roundedBid,
+    state: originalState,
+  };
+}
+
+function isRowChanged({
+  originalBid,
+  originalBidNumber,
+  originalState,
+  updatedBid,
+  updatedState,
+}: {
+  originalBid: PrimitiveCell;
+  originalBidNumber: number | null;
+  originalState: string;
+  updatedBid: number | "";
+  updatedState: string;
+}): boolean {
+  const bidChanged =
+    updatedBid === ""
+      ? stringifyCell(originalBid).trim() !== ""
+      : originalBidNumber === null || roundToTwoDecimals(originalBidNumber) !== updatedBid;
+
+  return bidChanged || originalState !== updatedState;
+}
+
+function createOutputRow(
+  headers: string[],
+  row: PrimitiveCell[]
+): Record<string, PrimitiveCell> {
+  return headers.reduce<Record<string, PrimitiveCell>>((record, header, index) => {
+    record[header] = row[index] ?? "";
+    return record;
+  }, {});
+}
+
+function padRow(row: PrimitiveCell[], length: number): PrimitiveCell[] {
+  if (row.length >= length) {
+    return row.slice(0, length);
+  }
+
+  return [...row, ...Array.from({ length: length - row.length }, () => "")];
+}
+
+function normalizeHeader(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function normalizeKey(value: string): string {
+  return value.trim().toUpperCase();
+}
+
+function normalizeAcos(value: number): number | null {
+  if (!Number.isFinite(value) || value < 0) {
+    return null;
+  }
+
+  return value > 1 ? value / 100 : value;
+}
+
+function parseNumber(value: PrimitiveCell): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const sanitized = value.replace(/,/g, "").trim();
+  if (!sanitized) {
+    return null;
+  }
+
+  const numericValue = Number(sanitized);
+  return Number.isFinite(numericValue) ? numericValue : null;
+}
+
+function stringifyCell(value: PrimitiveCell): string {
   if (value === null || value === undefined) {
-    return '';
-  }
-
-  if (value instanceof Date) {
-    return value.toISOString();
+    return "";
   }
 
   return String(value);
 }
 
-function normalizeHeader(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]/g, '');
+function asNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function normalizeKey(value: CellValue | string): string {
-  return String(value ?? '')
-    .toLowerCase()
-    .trim()
-    .replace(/\s+/g, ' ');
+function roundToTwoDecimals(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
-function roundToCurrency(value: number): number {
-  return Math.round(value * 100) / 100;
+function isSponsoredBrands(sheetName: string): boolean {
+  const lowered = sheetName.toLowerCase();
+  return lowered.includes("sponsored brands") || lowered.includes("sb");
 }
 
-function roundToPercent(value: number): number {
-  return Math.round(value * 100) / 100;
+function toCellReference(columnIndex: number, rowNumber: number): string {
+  return `${toColumnLabel(columnIndex)}${rowNumber}`;
 }
 
-function percentToFraction(value: number): number {
-  return value / 100;
-}
+function toColumnLabel(columnIndex: number): string {
+  let currentIndex = columnIndex;
+  let label = "";
 
-function normalizeFormulaNumber(value: unknown): number | null {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
-function normalizePercentFormulaNumber(value: unknown): number | null {
-  const normalized = normalizeFormulaNumber(value);
-  return normalized === null ? null : roundToPercent(normalized * 100);
-}
-
-function safeDivide(numerator: number, denominator: number): number | null {
-  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) {
-    return null;
+  while (currentIndex >= 0) {
+    label = String.fromCharCode((currentIndex % 26) + 65) + label;
+    currentIndex = Math.floor(currentIndex / 26) - 1;
   }
 
-  const result = numerator / denominator;
-  return Number.isFinite(result) ? result : null;
+  return label;
 }
 
-function toFiniteNumber(value: unknown): number | null {
-  const parsed = typeof value === 'number' ? value : Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
